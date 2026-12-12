@@ -107,6 +107,12 @@ local E_POP  = TweenInfo.new(0.48, Enum.EasingStyle.Back,  Enum.EasingDirection.
 local E_SMOO = TweenInfo.new(0.46, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 local E_SPRING = TweenInfo.new(0.7, Enum.EasingStyle.Elastic, Enum.EasingDirection.Out)
 local E_SNAP = TweenInfo.new(0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+local function toEnum(name)
+	for _, e in ipairs({ Enum.KeyCode, Enum.UserInputType }) do
+		local ok, item = pcall(function() return e[name] end)
+		if ok and item then return item end
+	end
+end
 local function tween(inst, info, goal)
 	if SPEED.mul ~= 1 then
 		info = TweenInfo.new(info.Time * SPEED.mul, info.EasingStyle, info.EasingDirection, info.RepeatCount, info.Reverses, info.DelayTime)
@@ -188,6 +194,7 @@ function UILib:Window(config)
 	local function alive() return _aliveRef.alive end
 
 	local Window = { Flags={}, Elements={}, Categories={}, Open=true, Theme=T, _accent=aLo, _recolor={}, Keybind=config.Keybind or Enum.KeyCode.RightShift }
+	Window._aliases = {}   -- legacy config key -> current flag
 	Window._flagTaken = {}   -- every config key handed out so far, so two elements never share one
 	Window.OnPanic     = Signal("OnPanic")
 	Window.OnClose     = Signal("OnClose")
@@ -749,19 +756,29 @@ function UILib:Window(config)
 	local ctxScale = new("UIScale", { Scale=1, Parent=ctx })
 	local ctxBlocker = new("TextButton", { BackgroundTransparency=1, Size=UDim2.new(1,0,1,0), Text="", Visible=false, ZIndex=87, Parent=gui })
 	ctxBlocker.MouseButton1Click:Connect(function() ctx.Visible=false; ctxBlocker.Visible=false end)
+	local function isShown(o)
+		while o and o ~= gui do
+			if o:IsA("GuiObject") and not o.Visible then return false end
+			o = o.Parent
+		end
+		return o == gui
+	end
 	UIS_.InputBegan:Connect(function(input, processed)
 		if input.UserInputType ~= Enum.UserInputType.MouseButton2 then return end
 		if not Window.Open or ctx.Visible then return end
+		if Window._listening or os.clock() < (Window._mbHold or 0) then return end
 		local m = UserInputService:GetMouseLocation()
 		local hit
 		for _, t in ipairs(Window._ctxTargets) do
 			local f = t.frame
-			if f and f.Parent and f.Visible then
+			if f and isShown(f) then
 				local p, sz = f.AbsolutePosition, f.AbsoluteSize
 				if m.X >= p.X and m.X <= p.X + sz.X and m.Y >= p.Y + 36 and m.Y <= p.Y + sz.Y + 36 then hit = t break end
 			end
 		end
 		if not hit then return end
+		if hit.el._hover and hit.el._hover() then return end   -- keybind owns its own menu
+		if Window._overSub and not hit.frame:IsDescendantOf(Window._subPop) then return end
 		local el, ttl = hit.el, hit.title
 		local items = {}
 		local dkey = el.Flag or ttl   -- config key, which is no longer always the display name
@@ -903,7 +920,11 @@ function UILib:Window(config)
 	local subScale = new("UIScale", { Scale=1, Parent=subPop })
 	local subBlocker = new("TextButton", { BackgroundTransparency=1, Size=UDim2.new(1,0,1,0), Text="", Visible=false, ZIndex=75, Parent=gui })
 	Window._subPop, Window._subOwner = subPop, nil
+	Window._overSub = false
+	subPop.MouseEnter:Connect(function() Window._overSub = true end)
+	subPop.MouseLeave:Connect(function() Window._overSub = false end)
 	local function closeSub()
+		Window._overSub = false
 		if not subPop.Visible then return end
 		tween(subScale, E_FAST, { Scale=0.9 })
 		task.delay(0.12, function() subPop.Visible=false; subBlocker.Visible=false; if Window._subOwner then Window._subOwner.Parent = subPop end end)
@@ -1003,10 +1024,12 @@ function UILib:Window(config)
 	function Window:GetConfig()
 		local out = {}
 		for flag, value in pairs(Window.Flags) do
-			if typeof(value)=="EnumItem" then out[flag]=value.Name
-			elseif typeof(value)=="Color3" then out[flag]={value.R,value.G,value.B}
-			elseif type(value)=="table" then local c={} for i,x in ipairs(value) do c[i]=x end out[flag]=c
-			else out[flag]=value end
+			if not flag:find(" (state)", 1, true) then
+				if typeof(value)=="EnumItem" then out[flag]=value.Name
+				elseif typeof(value)=="Color3" then out[flag]={value.R,value.G,value.B}
+				elseif type(value)=="table" then local c={} for i,x in ipairs(value) do c[i]=x end out[flag]=c
+				else out[flag]=value end
+			end
 		end
 		return out
 	end
@@ -1027,14 +1050,28 @@ function UILib:Window(config)
 		return Window:_applyConfig(data)
 	end
 	function Window:_applyConfig(data)
-		if type(data)~="table" then return end
+		if type(data)~="table" then warn("[Azurite] LoadConfig expected a table, got "..typeof(data)..(type(data)=="string" and " (decode the JSON first)" or "")); return end
+		local function find(flag) return Window.Elements[flag] or Window.Elements[Window._aliases[flag] or ""] end
+		local binds, missed = {}, {}
 		for flag, value in pairs(data) do
-			local el = Window.Elements[flag]
-			if el and el.Set then
-				if type(value)=="table" and #value==3 and type(value[1])=="number" and value[1]<=1 then value = Color3.new(value[1],value[2],value[3]) end
-				pcall(function() el:Set(value) end)
+			local el = find(flag)
+			if el and el._isBind then
+				local ok0, e0 = pcall(function() el:Set(nil, true) end); if not ok0 then warn("[Azurite] clear bind "..tostring(flag)..": "..tostring(e0)) end   -- pass 1: free every key so swapped binds can load
+				binds[#binds+1] = { el, value }
 			end
 		end
+		for _, b in ipairs(binds) do local ok1, e1 = pcall(function() b[1]:Set(b[2], true) end); if not ok1 then warn("[Azurite] set bind "..tostring(b[1].Flag)..": "..tostring(e1)) end end
+		for flag, value in pairs(data) do
+			local el = find(flag)
+			if el and el.Set and not el._isBind then
+				if type(value)=="table" and #value==3 and type(value[1])=="number" and value[1]<=1 then value = Color3.new(value[1],value[2],value[3]) end
+				local ok2, e2 = pcall(function() el:Set(value) end)
+				if not ok2 then warn("[Azurite] load "..tostring(flag)..": "..tostring(e2)) end
+			elseif not el then
+				missed[#missed+1] = tostring(flag)
+			end
+		end
+		if #missed > 0 then warn(("[Azurite] LoadConfig: %d key(s) matched no element, e.g. %s"):format(#missed, table.concat(missed, ", ", 1, math.min(5, #missed)))) end
 	end
 	local ATTR = "AzuriteCfg"
 	local function enc(t)
@@ -1472,7 +1509,7 @@ function UILib:Window(config)
 					skinTag(new("TextLabel", { BackgroundTransparency=1, Size=UDim2.new(1,0,0,15), Font=T.FontBold, Text=text, TextColor3=T.Text, TextSize=12, TextXAlignment=Enum.TextXAlignment.Left, ZIndex=77, Parent=subContent }), "text")
 					if opts.Keybind ~= nil and opts.Keybind ~= false then
 						local prev = curParent; curParent = subContent
-						kbEl = boxAPI:Keybind(opts.KeybindName or (text .. " bind"), (typeof(opts.Keybind)=="EnumItem") and opts.Keybind or nil, nil, { Mode = opts.KeybindMode or "Toggle", Modes = opts.KeybindModes or { "Toggle", "Hold" }, AskMode = (opts.KeybindModes ~= nil) })
+						kbEl = boxAPI:Keybind(opts.KeybindName or (text .. " bind"), (typeof(opts.Keybind)=="EnumItem") and opts.Keybind or nil, nil, { Mode = opts.KeybindMode or "Toggle", Modes = opts.KeybindModes or { "Toggle", "Hold" }, AskMode = (opts.KeybindModes ~= nil), Flag = opts.Flag and (opts.Flag .. "_bind") or nil, Legacy = text .. " bind" })
 						kbEl._bound = element
 						element.Bind = kbEl
 						curParent = prev
@@ -1720,14 +1757,20 @@ function UILib:Window(config)
 				cb = cb or function() end
 				kopts = kopts or {}
 				local flag = mkFlag(text, kopts)
+				local modeFlag = flag .. " (mode)"
+				Window._flagTaken[modeFlag] = true
+				if kopts.Legacy and kopts.Legacy ~= flag then Window._aliases[kopts.Legacy] = flag end
 				local MODES = kopts.Modes or { "Toggle", "Hold", "Always" }
 				local f = line(24)
 				local l = lbl(f, text, 0); l.Size = UDim2.new(1,-84,1,0)
 				local disp = new("TextButton", { Name="AF", BackgroundColor3=T.Element, BorderSizePixel=0, AnchorPoint=Vector2.new(1,0.5), Position=UDim2.new(1,0,0.5,0), Size=UDim2.new(0,80,0,22), Font=T.FontMed, Text="None", TextColor3=aLo, TextSize=11, TextScaled=false, TextTruncate=Enum.TextTruncate.AtEnd, AutoButtonColor=false, Parent=f })
 				corner(disp, T.RadiusXs); skinTag(disp, "element")
 
-				local element = { Value=nil, Flag=flag, Mode = kopts.Mode or MODES[1] or "Toggle", Active = false }
-				local listening, listenAt = false, 0
+				local element = { Value=nil, Flag=flag, Mode = kopts.Mode or MODES[1] or "Toggle", Active = false, _isBind = true }
+				local listening, listenAt, hovering = false, 0, false
+				disp.MouseEnter:Connect(function() hovering = true end)
+				disp.MouseLeave:Connect(function() hovering = false end)
+				element._hover = function() return hovering end
 
 				-- keyboard keys AND mouse buttons are both valid binds
 				local function keyName(k)
@@ -1767,20 +1810,22 @@ function UILib:Window(config)
 					for _, mm in ipairs(MODES) do if mm == m then okMode = true end end
 					if not okMode then m = MODES[1] end
 					element.Mode = m
+					Window.Flags[modeFlag] = element.Mode
 					if element.Mode == "Always" then if not element.Active then fire(true) end
 					elseif element.Active and element.Mode ~= "Toggle" then fire(false) end
 					if element._modeSync then element._modeSync(element.Mode) end
 					refreshText()
 				end
 				function element:Set(k, skip)
-					if typeof(k) == "string" then k = Enum.KeyCode[k] end
+					if k == "None" then k = nil
+					elseif typeof(k) == "string" then k = toEnum(k) end
 					if k and not Window:_bindKey(k, element.Value, flag) then
 						if skip then task.delay(2.5, function() Window:Notify(("%s: %s already bound"):format(flag, keyName(k)), { Type="warning", Duration=3 }) end)
 						else Window:Notify("Key already in use", { Type="warning", Duration=2 }) end
 						return
 					end
 					if not k and element.Value then Window:_bindKey(nil, element.Value, flag) end
-					element.Value = k; Window.Flags[flag] = k
+					element.Value = k; Window.Flags[flag] = k and k.Name or "None"
 					refreshText()
 					if not skip then task.spawn(cb, element.Active, k, element.Mode) end
 				end
@@ -1796,13 +1841,22 @@ function UILib:Window(config)
 				end
 				element.AskMode = askMode
 
+				local function stopListening()
+					listening = false
+					Window._mbHold = os.clock() + 0.35        -- swallow the release/click that follows
+					task.defer(function() Window._listening = false end)
+					tween(disp, E_FAST, { BackgroundColor3 = T.Element }); refreshText()
+				end
+
 				disp.MouseButton1Click:Connect(function()
+					if os.clock() < (Window._mbHold or 0) then return end
 					if listening then stopListening(); return end
-					listening = true; listenAt = os.clock()
+					listening = true; Window._listening = true; listenAt = os.clock()
 					disp.Text = "press key \u{00B7} esc = none"
 					tween(disp, E_FAST, { BackgroundColor3 = Window._accent })
 				end)
 				disp.MouseButton2Click:Connect(function()
+					if listening or os.clock() < (Window._mbHold or 0) then return end
 					if element.Value == nil then return end
 					local items = {}
 					if #MODES > 1 then table.insert(items, { "Change mode\u{2026}", function() askMode() end }) end
@@ -1810,36 +1864,25 @@ function UILib:Window(config)
 					Window:_showCtx(items)
 				end)
 
-				local function overDisp()
-					local m = UserInputService:GetMouseLocation()
-					local p, sz = disp.AbsolutePosition, disp.AbsoluteSize
-					return m.X >= p.X - 2 and m.X <= p.X + sz.X + 2 and m.Y >= p.Y + 34 and m.Y <= p.Y + sz.Y + 38
-				end
-				local function stopListening() listening = false; tween(disp, E_FAST, { BackgroundColor3 = T.Element }); refreshText() end
 				UIS_.InputBegan:Connect(function(input, processed)
 					if listening then
-						if os.clock() - listenAt < 0.2 then return end
 						local it = input.UserInputType
+						if it ~= Enum.UserInputType.Keyboard and os.clock() - listenAt < 0.05 then return end   -- keys bind instantly; only mouse needs the tiny guard
 						if it == Enum.UserInputType.Keyboard then
 							local kc = input.KeyCode
+							stopListening()
 							if kc == Enum.KeyCode.Escape or kc == Enum.KeyCode.Backspace or kc == Enum.KeyCode.Delete then
-								listening = false
-								tween(disp, E_FAST, { BackgroundColor3 = T.Element })
 								element:Set(nil)
 							else
-								listening = false
-								tween(disp, E_FAST, { BackgroundColor3 = T.Element })
 								element:Set(kc)
 								if #MODES > 1 and kopts.AskMode then task.defer(askMode) end
 							end
 						elseif it == Enum.UserInputType.MouseButton1 or it == Enum.UserInputType.MouseButton2 or it == Enum.UserInputType.MouseButton3 then
-							if overDisp() then
-								listening = false
-								tween(disp, E_FAST, { BackgroundColor3 = T.Element })
+							local was = hovering
+							stopListening()
+							if was then
 								element:Set(it)
 								if #MODES > 1 and kopts.AskMode then task.defer(askMode) end
-							else
-								stopListening()   -- clicking outside cancels, never binds M1
 							end
 						end
 						return
@@ -1862,6 +1905,9 @@ function UILib:Window(config)
 				if defaultKey then element:Set(defaultKey, true) end
 				if Window._addBind then Window:_addBind(text, element, element.Mode) end
 				Window.Elements[flag] = element
+				Window.Flags[flag] = element.Value and element.Value.Name or "None"
+				Window.Elements[modeFlag] = { Set = function(_, m) element:SetMode(m) end, Get = function() return element.Mode end }
+				Window.Flags[modeFlag] = element.Mode
 				reg(f, text, element); return element
 			end
 			function boxAPI:Colorpicker(text, default, cb, copts)
